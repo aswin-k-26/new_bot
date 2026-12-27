@@ -18,6 +18,8 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 STATE_FILE = Path(__file__).with_name("state.json")
 MAX_PER_SECTION = 5
 SUMMARY_CHARS = 350
+RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "0"))
+NEWS_EVERY = int(os.environ.get("NEWS_EVERY", "300"))
 UA = {"User-Agent": "Mozilla/5.0 (news-digest-bot)"}
 
 
@@ -85,9 +87,15 @@ def send(text, preview=True):
     return False
 
 
-def handle_commands(state):
-    r = requests.get(f"{API}/getUpdates",
-                     params={"offset": state["offset"], "timeout": 0}, timeout=30).json()
+def handle_commands(state, wait=0):
+    try:
+        r = requests.get(f"{API}/getUpdates",
+                         params={"offset": state["offset"], "timeout": wait},
+                         timeout=wait + 15).json()
+    except requests.RequestException as e:
+        print("getUpdates error:", e)
+        time.sleep(3)
+        return
     for u in r.get("result", []):
         state["offset"] = u["update_id"] + 1
         msg = u.get("message") or {}
@@ -159,30 +167,42 @@ def collect(urls, seen):
     return out[:MAX_PER_SECTION]
 
 
+def send_news(state):
+    seen = set(state["seen"])
+    count = 0
+    for section, urls in SECTIONS.items():
+        for title, link, entry, src in collect(urls, seen):
+            summary = get_summary(entry, title, link)
+            parts = [f"<b>{html.escape(section)}</b>", f"<b>{html.escape(title)}</b>"]
+            if summary:
+                parts.append(html.escape(summary))
+            if src:
+                parts.append(f"<i>Source: {html.escape(src)}</i>")
+            parts.append(f'<a href="{html.escape(link)}">Read full story</a>')
+            if send("\n\n".join(parts)):
+                seen.add(link)
+                state["seen"].append(link)
+                count += 1
+            time.sleep(1.2)
+    print(f"Sent {count} stories." if count else "Nothing new.")
+
+
 def main():
     state = load_state()
+    end = time.time() + RUN_SECONDS
+    next_news = 0
     try:
-        handle_commands(state)
-        if state["paused"]:
-            print("Paused (send /start to resume).")
-            return
-        seen = set(state["seen"])
-        count = 0
-        for section, urls in SECTIONS.items():
-            for title, link, entry, src in collect(urls, seen):
-                summary = get_summary(entry, title, link)
-                parts = [f"<b>{html.escape(section)}</b>", f"<b>{html.escape(title)}</b>"]
-                if summary:
-                    parts.append(html.escape(summary))
-                if src:
-                    parts.append(f"<i>Source: {html.escape(src)}</i>")
-                parts.append(f'<a href="{html.escape(link)}">Read full story</a>')
-                if send("\n\n".join(parts)):
-                    seen.add(link)
-                    state["seen"].append(link)
-                    count += 1
-                time.sleep(1.2)
-        print(f"Sent {count} stories." if count else "Nothing new.")
+        while True:
+            handle_commands(state, wait=25 if RUN_SECONDS else 0)
+            if time.time() >= next_news:
+                if state["paused"]:
+                    print("Paused (send /start to resume).")
+                else:
+                    send_news(state)
+                next_news = time.time() + NEWS_EVERY
+                save_state(state)
+            if time.time() + 30 >= end:
+                break
     finally:
         save_state(state)
 
